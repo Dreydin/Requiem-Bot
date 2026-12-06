@@ -1,4 +1,7 @@
+
 import os
+import time
+import asyncio
 import discord
 from discord.ext import commands
 
@@ -9,64 +12,221 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 CREATE_CHANNEL_NAME = "➕ Create Group"
-TEMP_CHANNELS = set()
+
+TEMP_CHANNELS = {}
+USER_COOLDOWNS = {}
+
+USER_COOLDOWN = 30
+GLOBAL_COOLDOWN = 5
+RATE_LIMIT_PAUSE = 1800
+
+last_creation = float("-inf")
+blocked_until = 0
+channel_lock = asyncio.Lock()
+commands_synced = False
+
+
+def handle_http_error(error, action):
+    global blocked_until
+
+    if error.status == 429:
+        blocked_until = time.monotonic() + RATE_LIMIT_PAUSE
+        print(
+            f"RATE LIMIT: {action} blocked. "
+            "Channel modifications paused for 30 minutes."
+        )
+    else:
+        print(f"ERROR: {action} | HTTP {error.status}")
 
 
 @bot.event
 async def on_ready():
+    global commands_synced
+
     print(f"Chameleon online as: {bot.user}")
     print("Watching for players joining Create Group...")
-    await bot.tree.sync()
+
+    if not commands_synced:
+        try:
+            await bot.tree.sync()
+            commands_synced = True
+        except discord.HTTPException as error:
+            handle_http_error(error, "Command sync")
 
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    print(f"VOICE EVENT: {member.display_name} | {before.channel} -> {after.channel}")
+    global last_creation
 
-    # Player joins Create Group
-    if after.channel is not None and after.channel.name == CREATE_CHANNEL_NAME:
+    # Ignore bots and changes that are not channel moves.
+    if member.bot or before.channel == after.channel:
+        return
 
-        category = after.channel.category
+    print(
+        f"VOICE EVENT: {member.display_name} | "
+        f"{before.channel} -> {after.channel}"
+    )
 
-        channel = await member.guild.create_voice_channel(
-            name=f"{member.display_name}'s Group",
-            category=category
+    async with channel_lock:
+
+        # Delete empty temporary channels.
+        if before.channel is not None:
+            channel = before.channel
+
+            if (
+                channel.id in TEMP_CHANNELS
+                and len(channel.members) == 0
+                and time.monotonic() >= blocked_until
+            ):
+                try:
+                    await channel.delete(
+                        reason="Temporary group is empty"
+                    )
+                    TEMP_CHANNELS.pop(channel.id, None)
+                    print(f"Deleted empty channel: {channel.name}")
+
+                except discord.NotFound:
+                    TEMP_CHANNELS.pop(channel.id, None)
+
+                except discord.HTTPException as error:
+                    handle_http_error(error, "Channel deletion")
+
+        # Only create groups from the designated channel.
+        if after.channel is None:
+            return
+
+        if after.channel.name != CREATE_CHANNEL_NAME:
+            return
+
+        # Confirm the player is still in Create Group.
+        if member.voice is None:
+            return
+
+        if member.voice.channel != after.channel:
+            return
+
+        now = time.monotonic()
+
+        # Stop requests during a rate-limit suspension.
+        if now < blocked_until:
+            print("Group creation paused due to rate limit.")
+            return
+
+        # Prevent repeated requests from the same player.
+        previous = USER_COOLDOWNS.get(
+            member.id, float("-inf")
         )
 
-        await member.move_to(channel)
-        TEMP_CHANNELS.add(channel.id)
+        if now - previous < USER_COOLDOWN:
+            print(f"User cooldown: {member.display_name}")
+            return
 
-        print(f"Created group channel for {member.display_name}")
+        # Prevent rapid server-wide channel creation.
+        if now - last_creation < GLOBAL_COOLDOWN:
+            print("Global creation cooldown active.")
+            return
 
-    # Player leaves a temporary group
-    if before.channel is not None:
+        USER_COOLDOWNS[member.id] = now
+        last_creation = now
 
-        channel = before.channel
+        try:
+            channel = await member.guild.create_voice_channel(
+                name=f"{member.display_name}'s Group",
+                category=after.channel.category,
+                reason="Temporary player group"
+            )
 
-        if (
-            channel.id in TEMP_CHANNELS
-and len(channel.members) == 0
-        ):
-            try:
+            TEMP_CHANNELS[channel.id] = member.id
+
+            if (
+                member.voice is not None
+                and member.voice.channel == after.channel
+            ):
+                await member.move_to(channel)
+                print(
+                    f"Created group channel for "
+                    f"{member.display_name}"
+                )
+
+            elif len(channel.members) == 0:
                 await channel.delete()
-                TEMP_CHANNELS.discard(channel.id)
-                print(f"Deleted empty channel: {channel.name}")
-            except discord.NotFound:
-                pass
-@bot.tree.command(name="rename", description="Rename your group channel")
-async def rename(interaction: discord.Interaction, new_name: str):
+                TEMP_CHANNELS.pop(channel.id, None)
+
+        except discord.HTTPException as error:
+            handle_http_error(error, "Group creation or move")
+
+
+@bot.tree.command(
+    name="rename",
+    description="Rename your group channel"
+)
+async def rename(
+    interaction: discord.Interaction,
+    new_name: str
+):
     if interaction.user.voice is None:
-        await interaction.response.send_message("You are not in a voice channel.", ephemeral=True)
+        await interaction.response.send_message(
+            "You are not in a voice channel.",
+            ephemeral=True
+        )
         return
 
     channel = interaction.user.voice.channel
 
-    if channel.name == CREATE_CHANNEL_NAME:
-        await interaction.response.send_message("You can't rename the Create Group channel.", ephemeral=True)
+    if channel.id not in TEMP_CHANNELS:
+        await interaction.response.send_message(
+            "You can only rename temporary group channels.",
+            ephemeral=True
+        )
         return
 
-    await channel.edit(name=new_name)
-    await interaction.response.send_message(f"Channel renamed to {new_name}.", ephemeral=True)
+    if TEMP_CHANNELS[channel.id] != interaction.user.id:
+        await interaction.response.send_message(
+            "Only the group creator can rename this channel.",
+            ephemeral=True
+        )
+        return
+
+    if time.monotonic() < blocked_until:
+        await interaction.response.send_message(
+            "Channel modifications are temporarily paused.",
+            ephemeral=True
+        )
+        return
+
+    new_name = new_name.strip()
+
+    if not new_name or len(new_name) > 100:
+        await interaction.response.send_message(
+            "Channel names must be between 1 and 100 characters.",
+            ephemeral=True
+        )
+        return
+
+    if new_name == CREATE_CHANNEL_NAME:
+        await interaction.response.send_message(
+            "That channel name is reserved.",
+            ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    try:
+        await channel.edit(name=new_name)
+
+        await interaction.followup.send(
+            f"Channel renamed to {new_name}.",
+            ephemeral=True
+        )
+
+    except discord.HTTPException as error:
+        handle_http_error(error, "Channel rename")
+
+        await interaction.followup.send(
+            "Unable to rename the channel right now.",
+            ephemeral=True
+        )
 
 
 token = os.getenv("DISCORD_BOT_TOKEN")
