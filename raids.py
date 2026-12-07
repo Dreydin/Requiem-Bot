@@ -9,7 +9,50 @@ from database import connect_database
 
 MOUNTAIN_TIME = ZoneInfo("America/Denver")
 
+class RaidSignupView(discord.ui.View):
 
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Confirmed",
+        style=discord.ButtonStyle.success,
+        custom_id="raid:confirmed"
+    )
+    async def confirmed(self, interaction, button):
+        await interaction.response.send_message(
+            "Confirmed selected.", ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Tentative",
+        style=discord.ButtonStyle.primary,
+        custom_id="raid:tentative"
+    )
+    async def tentative(self, interaction, button):
+        await interaction.response.send_message(
+            "Tentative selected.", ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Standby",
+        style=discord.ButtonStyle.secondary,
+        custom_id="raid:standby"
+    )
+    async def standby(self, interaction, button):
+        await interaction.response.send_message(
+            "Standby selected.", ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Absent",
+        style=discord.ButtonStyle.danger,
+        custom_id="raid:absent"
+    )
+    async def absent(self, interaction, button):
+        await interaction.response.send_message(
+            "Absent selected.", ephemeral=True
+        )
 class Raids(commands.Cog):
 
     def __init__(self, bot):
@@ -174,9 +217,10 @@ class Raids(commands.Cog):
                     f"The War Chamber | Raid #{raid_id}"
                 )
             )
-
+            
             message = await interaction.channel.send(
-                embed=embed
+                embed=embed,
+                view=RaidSignupView()
             )
 
             async with pool.acquire() as connection:
