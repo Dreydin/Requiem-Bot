@@ -9,7 +9,24 @@ intents = discord.Intents.default()
 intents.voice_states = True
 intents.message_content = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+
+class RequiemBot(commands.Bot):
+
+    async def setup_hook(self):
+        try:
+            await self.load_extension("characters")
+            print("Character registration module loaded.")
+        except Exception as error:
+            print(
+                f"CHARACTER MODULE ERROR: "
+                f"{type(error).__name__}: {error}"
+            )
+
+
+bot = RequiemBot(
+    command_prefix="!",
+    intents=intents
+)
 
 CREATE_CHANNEL_NAME = "➕ Create Group"
 
@@ -22,9 +39,11 @@ RATE_LIMIT_PAUSE = 1800
 
 last_creation = float("-inf")
 blocked_until = 0
+
 channel_lock = asyncio.Lock()
-commands_synced = False
 database_lock = asyncio.Lock()
+
+commands_synced = False
 
 
 def handle_http_error(error, action):
@@ -32,6 +51,7 @@ def handle_http_error(error, action):
 
     if error.status == 429:
         blocked_until = time.monotonic() + RATE_LIMIT_PAUSE
+
         print(
             f"RATE LIMIT: {action} blocked. "
             "Channel modifications paused for 30 minutes."
@@ -47,14 +67,15 @@ async def on_ready():
     print(f"Chameleon online as: {bot.user}")
     print("Watching for players joining Create Group...")
 
-    # Connect to PostgreSQL.
     async with database_lock:
         try:
             await asyncio.wait_for(
                 connect_database(),
                 timeout=15
             )
+
             print("Requiem database is ready.")
+
         except Exception as error:
             print(
                 f"DATABASE ERROR: {type(error).__name__}. "
@@ -63,8 +84,14 @@ async def on_ready():
 
     if not commands_synced:
         try:
-            await bot.tree.sync()
+            synced = await bot.tree.sync()
             commands_synced = True
+
+            print(
+                f"Successfully synchronized "
+                f"{len(synced)} slash commands."
+            )
+
         except discord.HTTPException as error:
             handle_http_error(error, "Command sync")
 
@@ -73,7 +100,6 @@ async def on_ready():
 async def on_voice_state_update(member, before, after):
     global last_creation
 
-    # Ignore bots and changes that are not channel moves.
     if member.bot or before.channel == after.channel:
         return
 
@@ -84,7 +110,6 @@ async def on_voice_state_update(member, before, after):
 
     async with channel_lock:
 
-        # Delete empty temporary channels.
         if before.channel is not None:
             channel = before.channel
 
@@ -97,23 +122,27 @@ async def on_voice_state_update(member, before, after):
                     await channel.delete(
                         reason="Temporary group is empty"
                     )
+
                     TEMP_CHANNELS.pop(channel.id, None)
-                    print(f"Deleted empty channel: {channel.name}")
+
+                    print(
+                        f"Deleted empty channel: {channel.name}"
+                    )
 
                 except discord.NotFound:
                     TEMP_CHANNELS.pop(channel.id, None)
 
                 except discord.HTTPException as error:
-                    handle_http_error(error, "Channel deletion")
+                    handle_http_error(
+                        error, "Channel deletion"
+                    )
 
-        # Only create groups from the designated channel.
         if after.channel is None:
             return
 
         if after.channel.name != CREATE_CHANNEL_NAME:
             return
 
-        # Confirm the player is still in Create Group.
         if member.voice is None:
             return
 
@@ -122,12 +151,10 @@ async def on_voice_state_update(member, before, after):
 
         now = time.monotonic()
 
-        # Stop requests during a rate-limit suspension.
         if now < blocked_until:
             print("Group creation paused due to rate limit.")
             return
 
-        # Prevent repeated requests from the same player.
         previous = USER_COOLDOWNS.get(
             member.id, float("-inf")
         )
@@ -136,7 +163,6 @@ async def on_voice_state_update(member, before, after):
             print(f"User cooldown: {member.display_name}")
             return
 
-        # Prevent rapid server-wide channel creation.
         if now - last_creation < GLOBAL_COOLDOWN:
             print("Global creation cooldown active.")
             return
@@ -158,6 +184,7 @@ async def on_voice_state_update(member, before, after):
                 and member.voice.channel == after.channel
             ):
                 await member.move_to(channel)
+
                 print(
                     f"Created group channel for "
                     f"{member.display_name}"
@@ -168,7 +195,9 @@ async def on_voice_state_update(member, before, after):
                 TEMP_CHANNELS.pop(channel.id, None)
 
         except discord.HTTPException as error:
-            handle_http_error(error, "Group creation or move")
+            handle_http_error(
+                error, "Group creation or move"
+            )
 
 
 @bot.tree.command(
@@ -179,6 +208,7 @@ async def rename(
     interaction: discord.Interaction,
     new_name: str
 ):
+
     if interaction.user.voice is None:
         await interaction.response.send_message(
             "You are not in a voice channel.",
@@ -247,6 +277,8 @@ async def rename(
 token = os.getenv("DISCORD_BOT_TOKEN")
 
 if not token:
-    raise RuntimeError("DISCORD_BOT_TOKEN has not been set.")
+    raise RuntimeError(
+        "DISCORD_BOT_TOKEN has not been set."
+    )
 
 bot.run(token)
