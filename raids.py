@@ -1,1 +1,251 @@
+import asyncio
+import discord
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from discord import app_commands
+from discord.ext import commands
+from database import connect_database
+
+
+MOUNTAIN_TIME = ZoneInfo("America/Denver")
+
+
+class Raids(commands.Cog):
+
+    def __init__(self, bot):
+        self.bot = bot
+
+    @app_commands.command(
+        name="raid_create",
+        description="Create a new War Chamber raid event"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.describe(
+        raid_name="Name of the raid",
+        raid_date="Raid date: YYYY-MM-DD",
+        start_time="Mountain Time: HH:MM (24-hour)",
+        end_time="Mountain Time: HH:MM (24-hour)",
+        max_players="Maximum number of raiders"
+    )
+    async def raid_create(
+        self,
+        interaction: discord.Interaction,
+        raid_name: str,
+        raid_date: str,
+        start_time: str = "18:00",
+        end_time: str = "21:00",
+        max_players: app_commands.Range[int, 1, 40] = 40
+    ):
+
+        await interaction.response.defer(ephemeral=True)
+
+        raid_name = raid_name.strip()
+
+        if not raid_name or len(raid_name) > 100:
+            await interaction.followup.send(
+                "Raid names must be between 1 and 100 characters."
+            )
+            return
+
+        try:
+            start = datetime.strptime(
+                f"{raid_date} {start_time}",
+                "%Y-%m-%d %H:%M"
+            ).replace(tzinfo=MOUNTAIN_TIME)
+
+            end = datetime.strptime(
+                f"{raid_date} {end_time}",
+                "%Y-%m-%d %H:%M"
+            ).replace(tzinfo=MOUNTAIN_TIME)
+
+        except ValueError:
+            await interaction.followup.send(
+                "Invalid date or time format.\n"
+                "Date: YYYY-MM-DD\n"
+                "Time: HH:MM (24-hour)"
+            )
+            return
+
+        if end <= start:
+            await interaction.followup.send(
+                "Raid end time must be after the start time."
+            )
+            return
+
+        if start <= datetime.now(MOUNTAIN_TIME):
+            await interaction.followup.send(
+                "Raid start time must be in the future."
+            )
+            return
+
+        raid_id = None
+        message = None
+
+        try:
+            pool = await asyncio.wait_for(
+                connect_database(), timeout=15
+            )
+
+            async with pool.acquire() as connection:
+                raid_id = await connection.fetchval(
+                    """
+                    INSERT INTO raids (
+                        guild_id,
+                        raid_name,
+                        start_time,
+                        end_time,
+                        max_players,
+                        channel_id,
+                        created_by,
+                        status
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    RETURNING raid_id
+                    """,
+                    interaction.guild_id,
+                    raid_name,
+                    start,
+                    end,
+                    max_players,
+                    interaction.channel_id,
+                    interaction.user.id,
+                    "scheduled"
+                )
+
+            start_stamp = int(start.timestamp())
+            end_stamp = int(end.timestamp())
+
+            embed = discord.Embed(
+                title=f"⚔️ {raid_name}",
+                description="**THE WAR CHAMBER**",
+                color=0x8B1A1A
+            )
+
+            embed.add_field(
+                name="Raid Date",
+                value=f"<t:{start_stamp}:D>",
+                inline=False
+            )
+
+            embed.add_field(
+                name="Raid Time",
+                value=(
+                    f"<t:{start_stamp}:t> — "
+                    f"<t:{end_stamp}:t>"
+                ),
+                inline=False
+            )
+
+            embed.add_field(
+                name="Confirmed",
+                value=f"0 / {max_players}",
+                inline=True
+            )
+
+            embed.add_field(
+                name="Tentative",
+                value="0",
+                inline=True
+            )
+
+            embed.add_field(
+                name="Standby",
+                value="0",
+                inline=True
+            )
+
+            embed.add_field(
+                name="Absent",
+                value="0",
+                inline=True
+            )
+
+            embed.add_field(
+                name="Raid Roster",
+                value="No signups yet.",
+                inline=False
+            )
+
+            embed.set_footer(
+                text=(
+                    f"Requiem Ultionis | "
+                    f"The War Chamber | Raid #{raid_id}"
+                )
+            )
+
+            message = await interaction.channel.send(
+                embed=embed
+            )
+
+            async with pool.acquire() as connection:
+                await connection.execute(
+                    """
+                    UPDATE raids
+                    SET message_id = $1
+                    WHERE raid_id = $2
+                    AND guild_id = $3
+                    """,
+                    message.id,
+                    raid_id,
+                    interaction.guild_id
+                )
+
+        except Exception as error:
+
+            print(
+                f"RAID CREATION ERROR: "
+                f"{type(error).__name__}: {error}"
+            )
+
+            if message is not None:
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+
+            if raid_id is not None:
+                try:
+                    async with pool.acquire() as connection:
+                        await connection.execute(
+                            """
+                            DELETE FROM raids
+                            WHERE raid_id = $1
+                            AND guild_id = $2
+                            """,
+                            raid_id,
+                            interaction.guild_id
+                        )
+                except Exception as cleanup_error:
+                    print(
+                        f"RAID CLEANUP ERROR: "
+                        f"{type(cleanup_error).__name__}"
+                    )
+
+            await interaction.followup.send(
+                "Unable to create the raid. "
+                "Check the Railway logs."
+            )
+            return
+
+        await interaction.followup.send(
+            f"Raid #{raid_id} created successfully."
+        )
+
+    @raid_create.error
+    async def raid_create_error(self, interaction, error):
+
+        if isinstance(
+            error,
+            app_commands.MissingPermissions
+        ):
+            await interaction.response.send_message(
+                "Only authorized leadership can create raids.",
+                ephemeral=True
+            )
+
+
+async def setup(bot):
+    await bot.add_cog(Raids(bot))
 
