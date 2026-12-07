@@ -13,14 +13,15 @@ intents.message_content = True
 class RequiemBot(commands.Bot):
 
     async def setup_hook(self):
-        try:
-            await self.load_extension("characters")
-            print("Character registration module loaded.")
-        except Exception as error:
-            print(
-                f"CHARACTER MODULE ERROR: "
-                f"{type(error).__name__}: {error}"
-            )
+        for module in ["characters", "raids"]:
+            try:
+                await self.load_extension(module)
+                print(f"{module} module loaded successfully.")
+            except Exception as error:
+                print(
+                    f"MODULE ERROR: {module} | "
+                    f"{type(error).__name__}: {error}"
+                )
 
 
 bot = RequiemBot(
