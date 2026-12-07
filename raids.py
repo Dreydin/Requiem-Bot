@@ -1,6 +1,6 @@
 import asyncio
 import discord
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from discord import app_commands
 from discord.ext import commands
@@ -245,7 +245,28 @@ class Raids(commands.Cog):
                 ephemeral=True
             )
 
+    @raid_create.autocomplete("raid_date")
+    async def raid_date_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str
+    ):
+        today = datetime.now(MOUNTAIN_TIME).date()
+        choices = []
 
+        for offset in range(14):
+            day = today + timedelta(days=offset)
+            label = day.strftime("%A, %B %d")
+
+            if current.lower() in label.lower():
+                choices.append(
+                    app_commands.Choice(
+                        name=label,
+                        value=day.isoformat()
+                    )
+                )
+
+        return choices
 async def setup(bot):
     await bot.add_cog(Raids(bot))
 
