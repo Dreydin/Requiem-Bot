@@ -1,9 +1,9 @@
-
 import os
 import time
 import asyncio
 import discord
 from discord.ext import commands
+from database import connect_database
 
 intents = discord.Intents.default()
 intents.voice_states = True
@@ -24,6 +24,7 @@ last_creation = float("-inf")
 blocked_until = 0
 channel_lock = asyncio.Lock()
 commands_synced = False
+database_lock = asyncio.Lock()
 
 
 def handle_http_error(error, action):
@@ -45,6 +46,20 @@ async def on_ready():
 
     print(f"Chameleon online as: {bot.user}")
     print("Watching for players joining Create Group...")
+
+    # Connect to PostgreSQL.
+    async with database_lock:
+        try:
+            await asyncio.wait_for(
+                connect_database(),
+                timeout=15
+            )
+            print("Requiem database is ready.")
+        except Exception as error:
+            print(
+                f"DATABASE ERROR: {type(error).__name__}. "
+                "Create Group will remain operational."
+            )
 
     if not commands_synced:
         try:
