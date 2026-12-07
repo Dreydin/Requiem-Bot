@@ -6,16 +6,35 @@ from discord.ext import commands
 from database import connect_database
 
 
-CLASSES = [
-    "Warrior",
-    "Rogue",
-    "Priest",
-    "Mage",
-    "Shaman",
-    "Warlock",
-    "Hunter",
-    "Druid"
-]
+SPECIALIZATIONS = {
+    "Warrior": [
+        "Arms", "Fury", "Protection"
+    ],
+    "Rogue": [
+        "Assassination", "Combat", "Subtlety"
+    ],
+    "Priest": [
+        "Discipline", "Holy", "Shadow"
+    ],
+    "Mage": [
+        "Arcane", "Fire", "Frost"
+    ],
+    "Shaman": [
+        "Elemental", "Enhancement", "Restoration"
+    ],
+    "Warlock": [
+        "Affliction", "Demonology", "Destruction"
+    ],
+    "Hunter": [
+        "Beast Mastery", "Marksmanship", "Survival"
+    ],
+    "Druid": [
+        "Balance", "Feral DPS",
+        "Feral Tank", "Restoration"
+    ]
+}
+
+CLASSES = list(SPECIALIZATIONS.keys())
 
 
 class Characters(commands.Cog):
@@ -30,8 +49,8 @@ class Characters(commands.Cog):
     @app_commands.guild_only()
     @app_commands.describe(
         character_name="Your in-game character name",
-        character_class="Your character's class",
-        specialization="Your character's specialization",
+        character_class="Select your character's class first",
+        specialization="Select your character's specialization",
         character_type="Main or Alt"
     )
     @app_commands.choices(
@@ -63,12 +82,27 @@ class Characters(commands.Cog):
             )
             return
 
-        if not specialization or len(specialization) > 50:
+        valid_specs = SPECIALIZATIONS.get(
+            character_class.value, []
+        )
+
+        matched_spec = next(
+            (
+                spec for spec in valid_specs
+                if spec.casefold() == specialization.casefold()
+            ),
+            None
+        )
+
+        if matched_spec is None:
             await interaction.followup.send(
-                "Please enter a valid specialization."
+                f"Invalid specialization for "
+                f"{character_class.value}.\n"
+                f"Available options: {', '.join(valid_specs)}"
             )
             return
 
+        specialization = matched_spec
         is_main = character_type.value == "main"
 
         try:
@@ -187,6 +221,30 @@ class Characters(commands.Cog):
                 "Please try again later."
             )
 
+    @register.autocomplete("specialization")
+    async def specialization_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str
+    ):
+        selected_class = getattr(
+            interaction.namespace,
+            "character_class",
+            None
+        )
+
+        if isinstance(selected_class, app_commands.Choice):
+            selected_class = selected_class.value
+
+        if selected_class not in SPECIALIZATIONS:
+            return []
+
+        return [
+            app_commands.Choice(name=spec, value=spec)
+            for spec in SPECIALIZATIONS[selected_class]
+            if current.casefold() in spec.casefold()
+        ][:25]
+
     @app_commands.command(
         name="characters",
         description="View your registered characters"
@@ -266,4 +324,3 @@ class Characters(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(Characters(bot))
-
