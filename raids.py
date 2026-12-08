@@ -66,7 +66,9 @@ async def update_raid_roster(interaction, raid_id):
         if not message.embeds:
             return
 
-        embed = message.embeds[0].copy()
+        embeds = list(message.embeds)
+        embed = embeds[-1].copy()
+        embeds[-1] = embed
 
         groups = {
             "confirmed": {},
@@ -158,7 +160,7 @@ async def update_raid_roster(interaction, raid_id):
                 value=roster,
                 inline=False
             )
-        await message.edit(embed=embed)
+        await message.edit(embeds=embeds)
 class RaidCharacterSelect(discord.ui.Select):
 
     def __init__(self, characters, raid_id, status):
@@ -573,12 +575,13 @@ class Raids(commands.Cog):
                 filename="warchamberbanner.png"
             )
 
-            embed.set_image(
+            banner_embed = discord.Embed(color=0x8B1A1A)
+            banner_embed.set_image(
                 url="attachment://warchamberbanner.png"
             )
 
             message = await interaction.channel.send(
-                embed=embed,
+                embeds=[banner_embed, embed],
                 file=banner,
                 view=RaidSignupView()
             )
