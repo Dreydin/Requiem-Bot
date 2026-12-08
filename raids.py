@@ -479,7 +479,7 @@ class RaidLayoutView(discord.ui.LayoutView):
         container.add_item(row)
         self.add_item(container)
         
-    class Raids(commands.Cog):
+class Raids(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
