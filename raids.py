@@ -167,7 +167,7 @@ async def update_raid_roster(interaction, raid_id):
                 value=roster,
                 inline=False
             )
-                if is_layout:
+            if is_layout:
             start_stamp = int(raid["start_time"].timestamp())
             end_stamp = int(raid["end_time"].timestamp())
 
