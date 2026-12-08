@@ -188,7 +188,10 @@ async def update_raid_roster(interaction, raid_id):
 
             await message.edit(
                 view=RaidLayoutView(details, roster),
-                attachments=message.attachments
+               attachments=[discord.File(
+    Path(__file__).with_name("warchamberbanner.png"),
+    filename="warchamberbanner.png"
+)]
             )
         else:
             await message.edit(embeds=embeds)
