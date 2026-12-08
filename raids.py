@@ -19,7 +19,7 @@ async def update_raid_roster(interaction, raid_id):
         async with pool.acquire() as conn:
             raid = await conn.fetchrow(
                 """
-                SELECT channel_id, message_id, max_players
+                SELECT channel_id, message_id, max_players, raid_name, start_time, end_time
                 FROM raids
                 WHERE raid_id = $1
                 AND guild_id = $2
@@ -63,13 +63,20 @@ async def update_raid_roster(interaction, raid_id):
             raid["message_id"]
         )
 
-        if not message.embeds:
-            return
+                is_layout = not message.embeds and bool(message.components)
 
-        embeds = list(message.embeds)
-        embed = embeds[-1].copy()
-        embeds[-1] = embed
+        if is_layout:
+            embed = discord.Embed(
+                title=f'⚔️ {raid["raid_name"]}',
+                color=0x8B1A1A
+            )
+        else:
+            if not message.embeds:
+                return
 
+            embeds = list(message.embeds)
+            embed = embeds[-1].copy()
+            embeds[-1] = embed
         groups = {
             "confirmed": {},
             "tentative": {},
@@ -160,7 +167,31 @@ async def update_raid_roster(interaction, raid_id):
                 value=roster,
                 inline=False
             )
-        await message.edit(embeds=embeds)
+                if is_layout:
+            start_stamp = int(raid["start_time"].timestamp())
+            end_stamp = int(raid["end_time"].timestamp())
+
+            details = (
+                f"# ⚔️ {raid['raid_name']}\n"
+                f"**Raid Date:** <t:{start_stamp}:D>\n"
+                f"**Raid Time:** <t:{start_stamp}:t> — <t:{end_stamp}:t>\n\n"
+                f"**Confirmed:** {counts['Confirmed']}\n"
+                f"**Tentative:** {counts['Tentative']}\n"
+                f"**Standby:** {counts['Standby']}\n"
+                f"**Absent:** {counts['Absent']}"
+            )
+
+            roster = "\n\n".join(
+                f"**{field.name}**\n{field.value[:800]}"
+                for field in embed.fields
+            )
+
+            await message.edit(
+                view=RaidLayoutView(details, roster),
+                attachments=message.attachments
+            )
+        else:
+            await message.edit(embeds=embeds)
 class RaidCharacterSelect(discord.ui.Select):
 
     def __init__(self, characters, raid_id, status):
@@ -401,7 +432,54 @@ class RaidSignupView(discord.ui.View):
         await self.select_character(
             interaction, "absent"
         )
-class Raids(commands.Cog):
+class RaidLayoutView(discord.ui.LayoutView):
+
+    def __init__(self, details, roster):
+        super().__init__(timeout=None)
+
+        container = discord.ui.Container(
+            accent_colour=0x8B1A1A
+        )
+
+        container.add_item(
+            discord.ui.MediaGallery(
+                discord.MediaGalleryItem(
+                    "attachment://warchamberbanner.png"
+                )
+            )
+        )
+
+        container.add_item(discord.ui.TextDisplay(details))
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(roster))
+        container.add_item(discord.ui.Separator())
+
+        row = discord.ui.ActionRow()
+
+        for status, style in (
+            ("confirmed", discord.ButtonStyle.success),
+            ("tentative", discord.ButtonStyle.primary),
+            ("standby", discord.ButtonStyle.secondary),
+            ("absent", discord.ButtonStyle.danger)
+        ):
+            button = discord.ui.Button(
+                label=status.title(),
+                style=style,
+                custom_id=f"raid:{status}"
+            )
+
+            async def callback(interaction, status=status):
+                await RaidSignupView().select_character(
+                    interaction, status
+                )
+
+            button.callback = callback
+            row.add_item(button)
+
+        container.add_item(row)
+        self.add_item(container)
+        
+        class Raids(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
@@ -575,15 +653,21 @@ class Raids(commands.Cog):
                 filename="warchamberbanner.png"
             )
 
-            banner_embed = discord.Embed(color=0x8B1A1A)
-            banner_embed.set_image(
-                url="attachment://warchamberbanner.png"
+                       details = (
+                f"# ⚔️ {raid_name}\n"
+                f"**Raid Date:** <t:{start_stamp}:D>\n"
+                f"**Raid Time:** <t:{start_stamp}:t> — <t:{end_stamp}:t>\n\n"
+                f"**Confirmed:** 0/{max_players}\n"
+                "**Tentative:** 0\n"
+                "**Standby:** 0\n"
+                "**Absent:** 0"
             )
 
+            roster = "**Raid Roster**\nNo signups yet."
+
             message = await interaction.channel.send(
-                embeds=[banner_embed, embed],
                 file=banner,
-                view=RaidSignupView()
+                view=RaidLayoutView(details, roster)
             )
             async with pool.acquire() as connection:
                 await connection.execute(
