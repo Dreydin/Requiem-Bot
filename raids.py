@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 import discord
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -563,11 +564,24 @@ class Raids(commands.Cog):
                 )
             )
             
-            message = await interaction.channel.send(
-                embed=embed,
-                view=RaidSignupView()
+            banner_path = Path(__file__).with_name(
+                "warchamberbanner.png"
             )
 
+            banner = discord.File(
+                banner_path,
+                filename="warchamberbanner.png"
+            )
+
+            embed.set_image(
+                url="attachment://warchamberbanner.png"
+            )
+
+            message = await interaction.channel.send(
+                embed=embed,
+                file=banner,
+                view=RaidSignupView()
+            )
             async with pool.acquire() as connection:
                 await connection.execute(
                     """
