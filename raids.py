@@ -68,32 +68,42 @@ async def update_raid_roster(interaction, raid_id):
         embed = message.embeds[0].copy()
 
         groups = {
-            "confirmed": [],
-            "tentative": [],
-            "standby": [],
-            "absent": []
+            "confirmed": {},
+            "tentative": {},
+            "standby": {},
+            "absent": {}
         }
 
         for signup in signups:
+            status = signup["status"]
+            class_name = signup["character_class"]
+
             name = discord.utils.escape_markdown(
                 signup["character_name"]
             )
+
             spec = signup["specialization"] or "Unspecified"
 
-            groups[signup["status"]].append(
-                f'{name} — '
-                f'{signup["character_class"]} '
-                f'({spec})'
+            groups[status].setdefault(
+                class_name, []
+            ).append(f"{name} — {spec}")
+
+        totals = {
+            status: sum(
+                len(members)
+                for members in classes.values()
             )
+            for status, classes in groups.items()
+        }
 
         counts = {
             "Confirmed": (
-                f'{len(groups["confirmed"])}'
+                f'{totals["confirmed"]}'
                 f'/{raid["max_players"]}'
             ),
-            "Tentative": str(len(groups["tentative"])),
-            "Standby": str(len(groups["standby"])),
-            "Absent": str(len(groups["absent"]))
+            "Tentative": str(totals["tentative"]),
+            "Standby": str(totals["standby"]),
+            "Absent": str(totals["absent"])
         }
 
         for index in reversed(range(len(embed.fields))):
@@ -113,25 +123,40 @@ async def update_raid_roster(interaction, raid_id):
             elif field.name.endswith(" Roster"):
                 embed.remove_field(index)
 
-        for status, members in groups.items():
+        for status, classes in groups.items():
             lines = []
-            length = 0
 
-            for member in members:
-                if length + len(member) + 1 > 900:
-                    remaining = len(members) - len(lines)
-                    lines.append(f"...and {remaining} more")
-                    break
+            for class_name, members in sorted(
+                classes.items()
+            ):
+                emoji = discord.utils.get(
+                    interaction.guild.emojis,
+                    name=f"classicon_{class_name.lower()}"
+                )
 
-                lines.append(member)
-                length += len(member) + 1
+                icon = str(emoji) if emoji else ""
+
+                lines.append(
+                    f"{icon} **{class_name} "
+                    f"({len(members)})**"
+                )
+
+                for member in members:
+                    lines.append(f"• {member}")
+
+                lines.append("")
+
+            roster = "\n".join(lines).strip() or "None"
+
+            if len(roster) > 1000:
+                roster = roster[:950].rsplit("\n", 1)[0]
+                roster += "\n...additional members"
 
             embed.add_field(
                 name=f"{status.title()} Roster",
-                value="\n".join(lines) or "None",
+                value=roster,
                 inline=False
             )
-
         await message.edit(embed=embed)
 class RaidCharacterSelect(discord.ui.Select):
 
