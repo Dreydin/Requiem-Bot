@@ -2,6 +2,7 @@ import os
 import time
 import asyncio
 import discord
+print(f"discord.py version: {discord.__version__}")
 from discord.ext import commands
 from database import connect_database
 
