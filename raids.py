@@ -8,7 +8,131 @@ from database import connect_database
 
 
 MOUNTAIN_TIME = ZoneInfo("America/Denver")
+raid_roster_lock = asyncio.Lock()
 
+
+async def update_raid_roster(interaction, raid_id):
+    async with raid_roster_lock:
+        pool = await connect_database()
+
+        async with pool.acquire() as conn:
+            raid = await conn.fetchrow(
+                """
+                SELECT channel_id, message_id, max_players
+                FROM raids
+                WHERE raid_id = $1
+                AND guild_id = $2
+                """,
+                raid_id,
+                interaction.guild_id
+            )
+
+            if not raid:
+                return
+
+            signups = await conn.fetch(
+                """
+                SELECT c.character_name,
+                       c.character_class,
+                       c.specialization,
+                       s.status
+                FROM signups s
+                JOIN characters c
+                    ON c.character_id = s.character_id
+                    AND c.guild_id = s.guild_id
+                WHERE s.raid_id = $1
+                AND s.guild_id = $2
+                ORDER BY c.character_class,
+                         c.character_name
+                """,
+                raid_id,
+                interaction.guild_id
+            )
+
+        channel = interaction.client.get_channel(
+            raid["channel_id"]
+        )
+
+        if channel is None:
+            channel = await interaction.client.fetch_channel(
+                raid["channel_id"]
+            )
+
+        message = await channel.fetch_message(
+            raid["message_id"]
+        )
+
+        if not message.embeds:
+            return
+
+        embed = message.embeds[0].copy()
+
+        groups = {
+            "confirmed": [],
+            "tentative": [],
+            "standby": [],
+            "absent": []
+        }
+
+        for signup in signups:
+            name = discord.utils.escape_markdown(
+                signup["character_name"]
+            )
+            spec = signup["specialization"] or "Unspecified"
+
+            groups[signup["status"]].append(
+                f'{name} — '
+                f'{signup["character_class"]} '
+                f'({spec})'
+            )
+
+        counts = {
+            "Confirmed": (
+                f'{len(groups["confirmed"])}'
+                f'/{raid["max_players"]}'
+            ),
+            "Tentative": str(len(groups["tentative"])),
+            "Standby": str(len(groups["standby"])),
+            "Absent": str(len(groups["absent"]))
+        }
+
+        for index in reversed(range(len(embed.fields))):
+            field = embed.fields[index]
+
+            if field.name == "Raid Roster":
+                embed.remove_field(index)
+
+            elif field.name in counts:
+                embed.set_field_at(
+                    index,
+                    name=field.name,
+                    value=counts[field.name],
+                    inline=field.inline
+                )
+
+            elif field.name.endswith(" Roster"):
+                embed.remove_field(index)
+
+        for status, members in groups.items():
+            lines = []
+            length = 0
+
+            for member in members:
+                if length + len(member) + 1 > 900:
+                    remaining = len(members) - len(lines)
+                    lines.append(f"...and {remaining} more")
+                    break
+
+                lines.append(member)
+                length += len(member) + 1
+
+            embed.add_field(
+                name=f"{status.title()} Roster",
+                value="\n".join(lines) or "None",
+                inline=False
+            )
+
+        await message.edit(embed=embed)
 class RaidCharacterSelect(discord.ui.Select):
 
     def __init__(self, characters, raid_id, status):
@@ -115,7 +239,12 @@ class RaidCharacterSelect(discord.ui.Select):
                     character_id,
                     self.status
                 )
-
+        try:
+            await update_raid_roster(
+                interaction, self.raid_id
+            )
+        except Exception as error:
+            print(f"Roster update error: {error}")
         await interaction.edit_original_response(
             content=(
                 f'**{character["character_name"]}** '
