@@ -9,10 +9,201 @@ from database import connect_database
 
 MOUNTAIN_TIME = ZoneInfo("America/Denver")
 
+class RaidCharacterSelect(discord.ui.Select):
+
+    def __init__(self, characters, raid_id, status):
+        self.raid_id = raid_id
+        self.status = status
+
+        options = [
+            discord.SelectOption(
+                label=character["character_name"][:100],
+                description=(
+                    f'{character["character_class"]} - '
+                    f'{character["specialization"] or "Unspecified"}'
+                )[:100],
+                value=str(character["character_id"])
+            )
+            for character in characters
+        ]
+
+        super().__init__(
+            placeholder="Select your character",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction):
+        character_id = int(self.values[0])
+
+        await interaction.response.defer(ephemeral=True)
+
+        pool = await connect_database()
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+
+                raid = await conn.fetchrow(
+                    """
+                    SELECT raid_id, status
+                    FROM raids
+                    WHERE raid_id = $1
+                    AND guild_id = $2
+                    FOR UPDATE
+                    """,
+                    self.raid_id,
+                    interaction.guild_id
+                )
+
+                if not raid or raid["status"] != "scheduled":
+                    await interaction.followup.send(
+                        "This raid is no longer available.",
+                        ephemeral=True
+                    )
+                    return
+
+                character = await conn.fetchrow(
+                    """
+                    SELECT character_name
+                    FROM characters
+                    WHERE character_id = $1
+                    AND guild_id = $2
+                    AND discord_id = $3
+                    """,
+                    character_id,
+                    interaction.guild_id,
+                    interaction.user.id
+                )
+
+                if not character:
+                    await interaction.followup.send(
+                        "Character not found.",
+                        ephemeral=True
+                    )
+                    return
+
+                await conn.execute(
+                    """
+                    DELETE FROM signups
+                    WHERE raid_id = $1
+                    AND guild_id = $2
+                    AND character_id IN (
+                        SELECT character_id
+                        FROM characters
+                        WHERE guild_id = $2
+                        AND discord_id = $3
+                    )
+                    """,
+                    self.raid_id,
+                    interaction.guild_id,
+                    interaction.user.id
+                )
+
+                await conn.execute(
+                    """
+                    INSERT INTO signups (
+                        guild_id,
+                        raid_id,
+                        character_id,
+                        status
+                    )
+                    VALUES ($1, $2, $3, $4)
+                    """,
+                    interaction.guild_id,
+                    self.raid_id,
+                    character_id,
+                    self.status
+                )
+
+        await interaction.edit_original_response(
+            content=(
+                f'**{character["character_name"]}** '
+                f'— {self.status.title()}\n'
+                "Your raid signup has been saved."
+            ),
+            view=None
+        )
+
+
 class RaidSignupView(discord.ui.View):
 
     def __init__(self):
         super().__init__(timeout=None)
+
+    async def select_character(self, interaction, status):
+        await interaction.response.defer(ephemeral=True)
+
+        pool = await connect_database()
+
+        async with pool.acquire() as conn:
+
+            raid = await conn.fetchrow(
+                """
+                SELECT raid_id
+                FROM raids
+                WHERE guild_id = $1
+                AND message_id = $2
+                AND status = 'scheduled'
+                """,
+                interaction.guild_id,
+                interaction.message.id
+            )
+
+            if not raid:
+                await interaction.followup.send(
+                    "This raid is no longer available.",
+                    ephemeral=True
+                )
+                return
+
+            characters = await conn.fetch(
+                """
+                SELECT character_id,
+                       character_name,
+                       character_class,
+                       specialization
+                FROM characters
+                WHERE guild_id = $1
+                AND discord_id = $2
+                ORDER BY is_main DESC, character_name
+                LIMIT 26
+                """,
+                interaction.guild_id,
+                interaction.user.id
+            )
+
+        if not characters:
+            await interaction.followup.send(
+                "Register a character using /register first.",
+                ephemeral=True
+            )
+            return
+
+        if len(characters) > 25:
+            await interaction.followup.send(
+                "You have more than 25 characters. "
+                "Character pagination is not available yet.",
+                ephemeral=True
+            )
+            return
+
+        view = discord.ui.View(timeout=180)
+
+        view.add_item(
+            RaidCharacterSelect(
+                characters,
+                raid["raid_id"],
+                status
+            )
+        )
+
+        await interaction.followup.send(
+            f"**{status.title()}**\n"
+            "Select the character you wish to sign up with.",
+            view=view,
+            ephemeral=True
+        )
 
     @discord.ui.button(
         label="Confirmed",
@@ -20,8 +211,8 @@ class RaidSignupView(discord.ui.View):
         custom_id="raid:confirmed"
     )
     async def confirmed(self, interaction, button):
-        await interaction.response.send_message(
-            "Confirmed selected.", ephemeral=True
+        await self.select_character(
+            interaction, "confirmed"
         )
 
     @discord.ui.button(
@@ -30,8 +221,8 @@ class RaidSignupView(discord.ui.View):
         custom_id="raid:tentative"
     )
     async def tentative(self, interaction, button):
-        await interaction.response.send_message(
-            "Tentative selected.", ephemeral=True
+        await self.select_character(
+            interaction, "tentative"
         )
 
     @discord.ui.button(
@@ -40,8 +231,8 @@ class RaidSignupView(discord.ui.View):
         custom_id="raid:standby"
     )
     async def standby(self, interaction, button):
-        await interaction.response.send_message(
-            "Standby selected.", ephemeral=True
+        await self.select_character(
+            interaction, "standby"
         )
 
     @discord.ui.button(
@@ -50,8 +241,8 @@ class RaidSignupView(discord.ui.View):
         custom_id="raid:absent"
     )
     async def absent(self, interaction, button):
-        await interaction.response.send_message(
-            "Absent selected.", ephemeral=True
+        await self.select_character(
+            interaction, "absent"
         )
 class Raids(commands.Cog):
 
