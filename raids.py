@@ -63,7 +63,7 @@ async def update_raid_roster(interaction, raid_id):
             raid["message_id"]
         )
 
-                is_layout = not message.embeds and bool(message.components)
+        is_layout = not message.embeds and bool(message.components)
 
         if is_layout:
             embed = discord.Embed(
