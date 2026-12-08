@@ -762,4 +762,5 @@ class Raids(commands.Cog):
         return choices
 async def setup(bot):
     await bot.add_cog(Raids(bot))
-
+    bot.add_view(RaidSignupView())
+    print("Persistent raid signup buttons registered.")
