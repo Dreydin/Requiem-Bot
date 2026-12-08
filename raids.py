@@ -479,7 +479,7 @@ class RaidLayoutView(discord.ui.LayoutView):
         container.add_item(row)
         self.add_item(container)
         
-        class Raids(commands.Cog):
+    class Raids(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
@@ -653,7 +653,7 @@ class RaidLayoutView(discord.ui.LayoutView):
                 filename="warchamberbanner.png"
             )
 
-                       details = (
+            details = (
                 f"# ⚔️ {raid_name}\n"
                 f"**Raid Date:** <t:{start_stamp}:D>\n"
                 f"**Raid Time:** <t:{start_stamp}:t> — <t:{end_stamp}:t>\n\n"
