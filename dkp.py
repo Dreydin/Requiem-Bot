@@ -992,5 +992,464 @@ class DKP(commands.Cog):
             )
         else:
             raise error
+    @app_commands.command(
+        name="dkp_award",
+        description="Preview or award raid attendance DKP"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.autocomplete(raid=raid_autocomplete)
+    @app_commands.describe(
+        raid="Select the raid",
+        confirm="True to award DKP; False to preview"
+    )
+    async def dkp_award(
+        self,
+        interaction: discord.Interaction,
+        raid: str,
+        confirm: bool = False
+    ):
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+
+        await interaction.response.defer(ephemeral=True)
+
+        mountain = ZoneInfo("America/Denver")
+        guild_id = interaction.guild_id
+
+        try:
+            raid_id = int(raid)
+
+            if not 0 < raid_id < 2**63:
+                raise ValueError
+
+        except ValueError:
+            await interaction.followup.send(
+                "Select a valid raid."
+            )
+            return
+
+        try:
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+
+                    raid_record = await conn.fetchrow(
+                        """
+                        SELECT raid_name, start_time,
+                               end_time, status
+                        FROM raids
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if raid_record is None:
+                        await interaction.followup.send(
+                            "Raid not found."
+                        )
+                        return
+
+                    if raid_record["status"] != "scheduled":
+                        await interaction.followup.send(
+                            "This raid is unavailable."
+                        )
+                        return
+
+                    session = await conn.fetchrow(
+                        """
+                        SELECT status
+                        FROM dkp_raid_sessions
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if session is None:
+                        await interaction.followup.send(
+                            "Load attendance using "
+                            "/dkp_attendance first."
+                        )
+                        return
+
+                    if session["status"] == "awarded":
+                        await interaction.followup.send(
+                            "DKP has already been awarded "
+                            "for this raid."
+                        )
+                        return
+
+                    raid_name = raid_record["raid_name"]
+
+                    is_test = "test" in raid_name.casefold()
+
+                    if confirm and is_test:
+                        await interaction.followup.send(
+                            "Test raids cannot distribute "
+                            "real DKP. Use preview mode."
+                        )
+                        return
+
+                    if (
+                        confirm
+                        and datetime.now(mountain)
+                        < raid_record["end_time"]
+                    ):
+                        await interaction.followup.send(
+                            "DKP cannot be awarded before "
+                            "the scheduled raid ends."
+                        )
+                        return
+
+                    attendance = await conn.fetch(
+                        """
+                        SELECT discord_id, character_name
+                        FROM dkp_attendance
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        ORDER BY discord_id
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if not attendance:
+                        await interaction.followup.send(
+                            "No players are recorded "
+                            "for this raid."
+                        )
+                        return
+
+                    raid_start = raid_record[
+                        "start_time"
+                    ].astimezone(mountain)
+
+                    raid_end = raid_record[
+                        "end_time"
+                    ].astimezone(mountain)
+
+                    days_since_tuesday = (
+                        raid_start.weekday() - 1
+                    ) % 7
+
+                    week_start = (
+                        raid_start - timedelta(
+                            days=days_since_tuesday
+                        )
+                    ).replace(
+                        hour=7,
+                        minute=0,
+                        second=0,
+                        microsecond=0
+                    )
+
+                    if raid_start < week_start:
+                        week_start -= timedelta(days=7)
+
+                    week_end = week_start + timedelta(
+                        days=7
+                    )
+
+                    midnight = (
+                        raid_start + timedelta(days=1)
+                    ).replace(
+                        hour=0,
+                        minute=0,
+                        second=0,
+                        microsecond=0
+                    )
+
+                    available_at = max(
+                        midnight,
+                        raid_end
+                    )
+
+                    results = []
+                    total_awarded = 0
+
+                    for player in attendance:
+
+                        player_id = player["discord_id"]
+                        player_name = player["character_name"]
+
+                        if confirm:
+                            await conn.execute(
+                                """
+                                INSERT INTO dkp_accounts (
+                                    guild_id, discord_id
+                                )
+                                VALUES ($1, $2)
+                                ON CONFLICT DO NOTHING
+                                """,
+                                guild_id,
+                                player_id
+                            )
+
+                            balance = await conn.fetchval(
+                                """
+                                SELECT balance
+                                FROM dkp_accounts
+                                WHERE guild_id = $1
+                                AND discord_id = $2
+                                FOR UPDATE
+                                """,
+                                guild_id,
+                                player_id
+                            )
+
+                        else:
+                            balance = await conn.fetchval(
+                                """
+                                SELECT balance
+                                FROM dkp_accounts
+                                WHERE guild_id = $1
+                                AND discord_id = $2
+                                """,
+                                guild_id,
+                                player_id
+                            )
+
+                        balance = balance or 0
+
+                        already_earned = await conn.fetchval(
+                            """
+                            SELECT COALESCE(
+                                SUM(t.amount), 0
+                            )
+                            FROM dkp_transactions t
+                            JOIN raids r
+                                ON r.guild_id = t.guild_id
+                                AND r.raid_id = t.raid_id
+                            WHERE t.guild_id = $1
+                            AND t.discord_id = $2
+                            AND t.transaction_type = 'earned'
+                            AND r.start_time >= $3
+                            AND r.start_time < $4
+                            """,
+                            guild_id,
+                            player_id,
+                            week_start,
+                            week_end
+                        )
+
+                        already_earned = int(
+                            already_earned or 0
+                        )
+
+                        remaining = max(
+                            0, 60 - already_earned
+                        )
+
+                        award = min(30, remaining)
+
+                        new_balance = balance + award
+
+                        if confirm:
+
+                            if award > 0:
+
+                                await conn.execute(
+                                    """
+                                    UPDATE dkp_accounts
+                                    SET balance = $3,
+                                        updated_at = NOW()
+                                    WHERE guild_id = $1
+                                    AND discord_id = $2
+                                    """,
+                                    guild_id,
+                                    player_id,
+                                    new_balance
+                                )
+
+                                await conn.execute(
+                                    """
+                                    INSERT INTO
+                                        dkp_transactions (
+                                        guild_id,
+                                        discord_id,
+                                        raid_id,
+                                        amount,
+                                        transaction_type,
+                                        reason,
+                                        balance_after,
+                                        performed_by,
+                                        available_at
+                                    )
+                                    VALUES (
+                                        $1, $2, $3, $4,
+                                        'earned',
+                                        $5, $6, $7, $8
+                                    )
+                                    """,
+                                    guild_id,
+                                    player_id,
+                                    raid_id,
+                                    award,
+                                    f"Raid attendance: {raid_name}",
+                                    new_balance,
+                                    interaction.user.id,
+                                    available_at
+                                )
+
+                            await conn.execute(
+                                """
+                                UPDATE dkp_attendance
+                                SET awarded_dkp = $4
+                                WHERE guild_id = $1
+                                AND raid_id = $2
+                                AND discord_id = $3
+                                """,
+                                guild_id,
+                                raid_id,
+                                player_id,
+                                award
+                            )
+
+                        total_awarded += award
+
+                        results.append({
+                            "name": player_name,
+                            "award": award,
+                            "weekly": already_earned + award,
+                            "balance": new_balance
+                        })
+
+                    if confirm:
+                        await conn.execute(
+                            """
+                            UPDATE dkp_raid_sessions
+                            SET status = 'awarded',
+                                awarded_by = $3,
+                                awarded_at = NOW()
+                            WHERE guild_id = $1
+                            AND raid_id = $2
+                            """,
+                            guild_id,
+                            raid_id,
+                            interaction.user.id
+                        )
+
+            title = (
+                "The Ledger | DKP Awarded"
+                if confirm
+                else "The Ledger | DKP Award Preview"
+            )
+
+            unlock_stamp = int(
+                available_at.timestamp()
+            )
+
+            reset_stamp = int(
+                week_end.timestamp()
+            )
+
+            for start in range(0, len(results), 10):
+
+                embed = discord.Embed(
+                    title=title,
+                    description=(
+                        f"**{raid_name}**\n"
+                        f"Raid #{raid_id}\n"
+                        f"Total attendance: {len(results)}\n"
+                        f"Total DKP: {total_awarded}\n\n"
+                        f"Spendable: <t:{unlock_stamp}:f>\n"
+                        f"Weekly reset: <t:{reset_stamp}:f>"
+                    ),
+                    color=0x8B1A1A
+                )
+
+                for result in results[start:start + 10]:
+
+                    name = discord.utils.escape_markdown(
+                        result["name"]
+                    )
+
+                    embed.add_field(
+                        name=name,
+                        value=(
+                            f'Award: +{result["award"]} DKP\n'
+                            f'Weekly earned: '
+                            f'{result["weekly"]}/60\n'
+                            f'New balance: '
+                            f'{result["balance"]} DKP'
+                        ),
+                        inline=False
+                    )
+
+                if not confirm:
+
+                    instructions = (
+                        "No DKP balances have been changed.\n"
+                    )
+
+                    if is_test:
+                        instructions += (
+                            "Test raid: real awards disabled."
+                        )
+                    else:
+                        instructions += (
+                            "Review attendance and run "
+                            "/dkp_award again with "
+                            "confirm set to True."
+                        )
+
+                    embed.add_field(
+                        name="Preview Only",
+                        value=instructions,
+                        inline=False
+                    )
+
+                else:
+                    embed.add_field(
+                        name="Award Complete",
+                        value=(
+                            "Attendance is now locked. "
+                            "Duplicate awards are prevented."
+                        ),
+                        inline=False
+                    )
+
+                embed.set_footer(
+                    text="Requiem Ultionis | The Ledger"
+                )
+
+                await interaction.followup.send(
+                    embed=embed,
+                    ephemeral=True
+                )
+
+        except Exception as error:
+            print(f"DKP AWARD ERROR: {error}")
+
+            await interaction.followup.send(
+                "Unable to complete the DKP award. "
+                "Check attendance and transaction "
+                "history before retrying."
+            )
+
+    @dkp_award.error
+    async def dkp_award_error(
+        self,
+        interaction,
+        error
+    ):
+        if isinstance(
+            error,
+            app_commands.MissingPermissions
+        ):
+            await interaction.response.send_message(
+                "Only authorized leadership can award DKP.",
+                ephemeral=True
+            )
+        else:
+            raise error
 async def setup(bot):
     await bot.add_cog(DKP(bot))
