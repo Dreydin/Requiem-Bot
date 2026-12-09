@@ -1,4 +1,3 @@
-
 import os
 import asyncpg
 
@@ -22,7 +21,6 @@ async def connect_database():
             raise
 
         pool = new_pool
-
         print("PostgreSQL database connected.")
         print("Database tables are ready.")
 
@@ -146,6 +144,58 @@ async def create_tables(db_pool):
                 )
                 WHERE transaction_type = 'earned'
                     AND raid_id IS NOT NULL;
+
+                CREATE TABLE IF NOT EXISTS dkp_raid_sessions (
+                    guild_id BIGINT NOT NULL,
+                    raid_id BIGINT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open', 'awarded')),
+                    created_by BIGINT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    awarded_by BIGINT,
+                    awarded_at TIMESTAMPTZ,
+                    PRIMARY KEY (guild_id, raid_id),
+                    FOREIGN KEY (guild_id, raid_id)
+                        REFERENCES raids(guild_id, raid_id),
+                    CHECK (
+                        (
+                            status = 'open'
+                            AND awarded_by IS NULL
+                            AND awarded_at IS NULL
+                        )
+                        OR (
+                            status = 'awarded'
+                            AND awarded_by IS NOT NULL
+                            AND awarded_at IS NOT NULL
+                        )
+                    )
+                );
+
+                CREATE TABLE IF NOT EXISTS dkp_attendance (
+                    guild_id BIGINT NOT NULL,
+                    raid_id BIGINT NOT NULL,
+                    discord_id BIGINT NOT NULL,
+                    character_name TEXT NOT NULL,
+                    added_by BIGINT NOT NULL,
+                    added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    awarded_dkp INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (
+                        guild_id, raid_id, discord_id
+                    ),
+                    FOREIGN KEY (guild_id, raid_id)
+                        REFERENCES dkp_raid_sessions(
+                            guild_id, raid_id
+                        ),
+                    CHECK (
+                        awarded_dkp BETWEEN 0 AND 30
+                    )
+                );
+
+                CREATE INDEX IF NOT EXISTS
+                    dkp_attendance_player_idx
+                ON dkp_attendance (
+                    guild_id, discord_id
+                );
             """)
 
 
