@@ -1,3 +1,4 @@
+
 import os
 import asyncpg
 
@@ -21,6 +22,7 @@ async def connect_database():
             raise
 
         pool = new_pool
+
         print("PostgreSQL database connected.")
         print("Database tables are ready.")
 
@@ -30,7 +32,6 @@ async def connect_database():
 async def create_tables(db_pool):
     async with db_pool.acquire() as connection:
         async with connection.transaction():
-
             await connection.execute("""
                 CREATE TABLE IF NOT EXISTS characters (
                     character_id BIGSERIAL PRIMARY KEY,
@@ -87,6 +88,64 @@ async def create_tables(db_pool):
                     FOREIGN KEY (guild_id, character_id)
                         REFERENCES characters(guild_id, character_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS dkp_accounts (
+                    guild_id BIGINT NOT NULL,
+                    discord_id BIGINT NOT NULL,
+                    balance BIGINT NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (guild_id, discord_id),
+                    CHECK (balance >= 0)
+                );
+
+                CREATE TABLE IF NOT EXISTS dkp_transactions (
+                    transaction_id BIGSERIAL PRIMARY KEY,
+                    guild_id BIGINT NOT NULL,
+                    discord_id BIGINT NOT NULL,
+                    raid_id BIGINT,
+                    amount BIGINT NOT NULL,
+                    transaction_type TEXT NOT NULL CHECK (
+                        transaction_type IN (
+                            'earned',
+                            'spent',
+                            'adjustment',
+                            'refund'
+                        )
+                    ),
+                    reason TEXT NOT NULL,
+                    item_name TEXT,
+                    balance_after BIGINT NOT NULL,
+                    performed_by BIGINT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    FOREIGN KEY (guild_id, discord_id)
+                        REFERENCES dkp_accounts(guild_id, discord_id),
+                    FOREIGN KEY (guild_id, raid_id)
+                        REFERENCES raids(guild_id, raid_id),
+                    CHECK (amount <> 0),
+                    CHECK (balance_after >= 0),
+                    CHECK (
+                        (transaction_type = 'earned' AND amount > 0)
+                        OR (transaction_type = 'spent' AND amount < 0)
+                        OR (transaction_type = 'refund' AND amount > 0)
+                        OR transaction_type = 'adjustment'
+                    )
+                );
+
+                CREATE INDEX IF NOT EXISTS
+                    dkp_transactions_player_idx
+                ON dkp_transactions (
+                    guild_id, discord_id, created_at
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                    dkp_unique_raid_award
+                ON dkp_transactions (
+                    guild_id, discord_id, raid_id
+                )
+                WHERE transaction_type = 'earned'
+                    AND raid_id IS NOT NULL;
             """)
 
 
