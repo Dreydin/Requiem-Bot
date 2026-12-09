@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -9,24 +10,117 @@ class DKP(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    async def character_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str
+    ):
+        async def search():
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                return await conn.fetch(
+                    """
+                    SELECT character_name, is_main
+                    FROM characters
+                    WHERE guild_id = $1
+                    AND strpos(
+                        LOWER(character_name),
+                        LOWER($2)
+                    ) > 0
+                    ORDER BY character_name
+                    LIMIT 25
+                    """,
+                    interaction.guild_id,
+                    current.strip()
+                )
+
+        try:
+            records = await asyncio.wait_for(
+                search(), timeout=2
+            )
+
+            return [
+                app_commands.Choice(
+                    name=(
+                        f'{record["character_name"]} '
+                        f'({"Main" if record["is_main"] else "Alt"})'
+                    )[:100],
+                    value=record["character_name"]
+                )
+                for record in records
+            ]
+
+        except Exception as error:
+            print(f"DKP AUTOCOMPLETE ERROR: {error}")
+            return []
+
+    async def resolve_player(
+        self,
+        interaction,
+        conn,
+        character
+    ):
+        if character is None:
+            return (
+                interaction.user.id,
+                interaction.user.display_name
+            )
+
+        record = await conn.fetchrow(
+            """
+            SELECT discord_id, character_name
+            FROM characters
+            WHERE guild_id = $1
+            AND LOWER(character_name) = LOWER($2)
+            """,
+            interaction.guild_id,
+            character.strip()
+        )
+
+        if record is None:
+            return None
+
+        return (
+            record["discord_id"],
+            record["character_name"]
+        )
+
     @app_commands.command(
         name="dkp_balance",
         description="View a player's DKP balance"
     )
     @app_commands.guild_only()
+    @app_commands.describe(
+        character="Search by registered character name"
+    )
+    @app_commands.autocomplete(
+        character=character_autocomplete
+    )
     async def dkp_balance(
         self,
         interaction: discord.Interaction,
-        player: discord.Member = None
+        character: str = None
     ):
         await interaction.response.defer(ephemeral=True)
-
-        player = player or interaction.user
 
         try:
             pool = await connect_database()
 
             async with pool.acquire() as conn:
+
+                target = await self.resolve_player(
+                    interaction, conn, character
+                )
+
+                if target is None:
+                    await interaction.followup.send(
+                        "Registered character not found."
+                    )
+                    return
+
+                player_id, player_name = target
+
                 balance = await conn.fetchval(
                     """
                     SELECT balance
@@ -35,7 +129,7 @@ class DKP(commands.Cog):
                     AND discord_id = $2
                     """,
                     interaction.guild_id,
-                    player.id
+                    player_id
                 )
 
             embed = discord.Embed(
@@ -45,7 +139,7 @@ class DKP(commands.Cog):
 
             embed.add_field(
                 name="Player",
-                value=player.display_name,
+                value=player_name,
                 inline=False
             )
 
@@ -75,14 +169,17 @@ class DKP(commands.Cog):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.describe(
-        player="Player receiving the adjustment",
+        character="Registered character receiving the adjustment",
         amount="Positive to add, negative to remove",
         reason="Reason for the adjustment"
+    )
+    @app_commands.autocomplete(
+        character=character_autocomplete
     )
     async def dkp_adjust(
         self,
         interaction: discord.Interaction,
-        player: discord.Member,
+        character: str,
         amount: app_commands.Range[int, -1000000, 1000000],
         reason: str
     ):
@@ -102,16 +199,44 @@ class DKP(commands.Cog):
             )
             return
 
-        if player.bot:
-            await interaction.followup.send(
-                "Bots cannot receive DKP."
-            )
-            return
-
         try:
             pool = await connect_database()
 
             async with pool.acquire() as conn:
+
+                target = await self.resolve_player(
+                    interaction, conn, character
+                )
+
+                if target is None:
+                    await interaction.followup.send(
+                        "Registered character not found."
+                    )
+                    return
+
+                player_id, player_name = target
+
+                member = interaction.guild.get_member(
+                    player_id
+                )
+
+                if member is None:
+                    try:
+                        member = await interaction.guild.fetch_member(
+                            player_id
+                        )
+                    except discord.NotFound:
+                        await interaction.followup.send(
+                            "Player is no longer in the server."
+                        )
+                        return
+
+                if member.bot:
+                    await interaction.followup.send(
+                        "Bots cannot receive DKP."
+                    )
+                    return
+
                 async with conn.transaction():
 
                     await conn.execute(
@@ -123,7 +248,7 @@ class DKP(commands.Cog):
                         ON CONFLICT DO NOTHING
                         """,
                         interaction.guild_id,
-                        player.id
+                        player_id
                     )
 
                     balance = await conn.fetchval(
@@ -135,7 +260,7 @@ class DKP(commands.Cog):
                         FOR UPDATE
                         """,
                         interaction.guild_id,
-                        player.id
+                        player_id
                     )
 
                     new_balance = balance + amount
@@ -150,7 +275,7 @@ class DKP(commands.Cog):
                         AND available_at > NOW()
                         """,
                         interaction.guild_id,
-                        player.id
+                        player_id
                     )
 
                     if new_balance < 0 or (
@@ -170,7 +295,7 @@ class DKP(commands.Cog):
                         AND discord_id = $2
                         """,
                         interaction.guild_id,
-                        player.id,
+                        player_id,
                         new_balance
                     )
 
@@ -191,7 +316,7 @@ class DKP(commands.Cog):
                         )
                         """,
                         interaction.guild_id,
-                        player.id,
+                        player_id,
                         amount,
                         reason,
                         new_balance,
@@ -205,7 +330,7 @@ class DKP(commands.Cog):
 
             embed.add_field(
                 name="Player",
-                value=player.display_name,
+                value=player_name,
                 inline=False
             )
 
@@ -245,32 +370,57 @@ class DKP(commands.Cog):
             )
 
     @dkp_adjust.error
-    async def dkp_adjust_error(self, interaction, error):
-
-        if isinstance(error, app_commands.MissingPermissions):
+    async def dkp_adjust_error(
+        self,
+        interaction,
+        error
+    ):
+        if isinstance(
+            error,
+            app_commands.MissingPermissions
+        ):
             await interaction.response.send_message(
                 "Only authorized leadership can adjust DKP.",
                 ephemeral=True
             )
+        else:
+            raise error
 
     @app_commands.command(
         name="dkp_history",
         description="View recent DKP transactions"
     )
     @app_commands.guild_only()
+    @app_commands.describe(
+        character="Search by registered character name"
+    )
+    @app_commands.autocomplete(
+        character=character_autocomplete
+    )
     async def dkp_history(
         self,
         interaction: discord.Interaction,
-        player: discord.Member = None
+        character: str = None
     ):
         await interaction.response.defer(ephemeral=True)
-
-        player = player or interaction.user
 
         try:
             pool = await connect_database()
 
             async with pool.acquire() as conn:
+
+                target = await self.resolve_player(
+                    interaction, conn, character
+                )
+
+                if target is None:
+                    await interaction.followup.send(
+                        "Registered character not found."
+                    )
+                    return
+
+                player_id, player_name = target
+
                 records = await conn.fetch(
                     """
                     SELECT amount,
@@ -285,12 +435,12 @@ class DKP(commands.Cog):
                     LIMIT 10
                     """,
                     interaction.guild_id,
-                    player.id
+                    player_id
                 )
 
             embed = discord.Embed(
                 title="The Ledger | Transaction History",
-                description=player.display_name,
+                description=player_name,
                 color=0x8B1A1A
             )
 
