@@ -760,6 +760,302 @@ class Raids(commands.Cog):
                 )
 
         return choices
+    async def raid_delete_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str
+    ):
+        try:
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                records = await conn.fetch(
+                    """
+                    SELECT raid_id, raid_name, start_time
+                    FROM raids
+                    WHERE guild_id = $1
+                    AND (
+                        strpos(LOWER(raid_name), LOWER($2)) > 0
+                        OR strpos(raid_id::text, $2) > 0
+                    )
+                    ORDER BY start_time DESC
+                    LIMIT 25
+                    """,
+                    interaction.guild_id,
+                    current.strip()
+                )
+
+            return [
+                app_commands.Choice(
+                    name=(
+                        f'#{record["raid_id"]} | '
+                        f'{record["raid_name"]} | '
+                        f'{record["start_time"].astimezone(MOUNTAIN_TIME):%m/%d/%Y %I:%M %p}'
+                    )[:100],
+                    value=str(record["raid_id"])
+                )
+                for record in records
+            ]
+
+        except Exception as error:
+            print(f"RAID DELETE SEARCH ERROR: {error}")
+            return []
+
+    @app_commands.command(
+        name="raid_delete",
+        description="Preview or permanently delete a raid"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.autocomplete(
+        raid=raid_delete_autocomplete
+    )
+    @app_commands.describe(
+        raid="Select the raid to delete",
+        confirm="True to permanently delete the selected raid"
+    )
+    async def raid_delete(
+        self,
+        interaction: discord.Interaction,
+        raid: str,
+        confirm: bool = False
+    ):
+        await interaction.response.defer(ephemeral=True)
+
+        guild_id = interaction.guild_id
+
+        try:
+            raid_id = int(raid)
+
+            if not 0 < raid_id < 2**63:
+                raise ValueError
+
+        except ValueError:
+            await interaction.followup.send(
+                "Select a valid raid."
+            )
+            return
+
+        try:
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+
+                    record = await conn.fetchrow(
+                        """
+                        SELECT raid_name, start_time,
+                               channel_id, message_id
+                        FROM raids
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if record is None:
+                        await interaction.followup.send(
+                            "Raid not found."
+                        )
+                        return
+
+                    session_status = await conn.fetchval(
+                        """
+                        SELECT status
+                        FROM dkp_raid_sessions
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    has_transactions = await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM dkp_transactions
+                            WHERE guild_id = $1
+                            AND raid_id = $2
+                        )
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if (
+                        has_transactions
+                        or session_status == "awarded"
+                    ):
+                        await interaction.followup.send(
+                            "This raid has recorded DKP history "
+                            "and cannot be deleted."
+                        )
+                        return
+
+                    signup_count = await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM signups
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    attendance_count = await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM dkp_attendance
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    raid_name = record["raid_name"]
+                    channel_id = record["channel_id"]
+                    message_id = record["message_id"]
+
+                    if not confirm:
+
+                        embed = discord.Embed(
+                            title="Raid Deletion Preview",
+                            description=(
+                                f"**{raid_name}**\n"
+                                f"Raid #{raid_id}\n"
+                                f"Date: <t:{int(record['start_time'].timestamp())}:f>\n\n"
+                                f"Signups: {signup_count}\n"
+                                f"Attendance records: {attendance_count}\n\n"
+                                "No DKP transactions recorded.\n"
+                                "Nothing has been deleted."
+                            ),
+                            color=0x8B1A1A
+                        )
+
+                        embed.add_field(
+                            name="Confirmation Required",
+                            value=(
+                                "Run /raid_delete again with "
+                                "the same raid and confirm=True."
+                            ),
+                            inline=False
+                        )
+
+                        embed.set_footer(
+                            text="Requiem Ultionis | The War Chamber"
+                        )
+
+                        await interaction.followup.send(
+                            embed=embed
+                        )
+                        return
+
+                    for table in (
+                        "dkp_attendance",
+                        "dkp_raid_sessions",
+                        "signups",
+                        "raids"
+                    ):
+                        await conn.execute(
+                            f"""
+                            DELETE FROM {table}
+                            WHERE guild_id = $1
+                            AND raid_id = $2
+                            """,
+                            guild_id,
+                            raid_id
+                        )
+
+        except Exception as error:
+            print(f"RAID DELETE ERROR: {error}")
+
+            await interaction.followup.send(
+                "Unable to delete the raid. "
+                "Check the Railway logs."
+            )
+            return
+
+        post_status = "No signup post recorded."
+
+        if channel_id and message_id:
+            try:
+                channel = interaction.client.get_channel(
+                    channel_id
+                )
+
+                if channel is None:
+                    channel = await interaction.client.fetch_channel(
+                        channel_id
+                    )
+
+                if getattr(channel, "guild", None) is None:
+                    raise ValueError("Invalid raid channel")
+
+                if channel.guild.id != guild_id:
+                    raise ValueError("Invalid raid guild")
+
+                message = await channel.fetch_message(
+                    message_id
+                )
+
+                await message.delete()
+
+                post_status = "Discord signup post deleted."
+
+            except discord.NotFound:
+                post_status = "Signup post already removed."
+
+            except Exception as error:
+                print(f"RAID POST DELETE ERROR: {error}")
+
+                post_status = (
+                    "Database records deleted, but the "
+                    "Discord signup post must be removed manually."
+                )
+
+        embed = discord.Embed(
+            title="Raid Deleted",
+            description=(
+                f"**{raid_name}**\n"
+                f"Raid #{raid_id}\n\n"
+                f"Signups removed: {signup_count}\n"
+                f"Attendance records removed: {attendance_count}\n\n"
+                f"{post_status}\n\n"
+                "Registered characters and DKP balances "
+                "were not changed."
+            ),
+            color=0x8B1A1A
+        )
+
+        embed.set_footer(
+            text="Requiem Ultionis | The War Chamber"
+        )
+
+        await interaction.followup.send(embed=embed)
+
+    @raid_delete.error
+    async def raid_delete_error(
+        self,
+        interaction,
+        error
+    ):
+        if isinstance(
+            error,
+            app_commands.MissingPermissions
+        ):
+            await interaction.response.send_message(
+                "Only authorized leadership can delete raids.",
+                ephemeral=True
+            )
+        else:
+            raise error
 async def setup(bot):
     await bot.add_cog(Raids(bot))
     bot.add_view(RaidSignupView())
