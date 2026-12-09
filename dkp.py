@@ -481,6 +481,516 @@ class DKP(commands.Cog):
                 "Unable to retrieve DKP history."
             )
 
+    async def raid_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str
+    ):
+        from zoneinfo import ZoneInfo
 
+        async def search():
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                return await conn.fetch(
+                    """
+                    SELECT raid_id, raid_name, start_time
+                    FROM raids
+                    WHERE guild_id = $1
+                    AND status = 'scheduled'
+                    AND (
+                        strpos(LOWER(raid_name), LOWER($2)) > 0
+                        OR strpos(raid_id::text, $2) > 0
+                    )
+                    ORDER BY start_time DESC
+                    LIMIT 25
+                    """,
+                    interaction.guild_id,
+                    current.strip()
+                )
+
+        try:
+            records = await asyncio.wait_for(
+                search(), timeout=2
+            )
+
+            choices = []
+
+            for record in records:
+                date = record["start_time"].astimezone(
+                    ZoneInfo("America/Denver")
+                ).strftime("%m/%d/%Y %I:%M %p")
+
+                choices.append(
+                    app_commands.Choice(
+                        name=(
+                            f'#{record["raid_id"]} | '
+                            f'{record["raid_name"]} | {date}'
+                        )[:100],
+                        value=str(record["raid_id"])
+                    )
+                )
+
+            return choices
+
+        except Exception as error:
+            print(f"DKP RAID SEARCH ERROR: {error}")
+            return []
+
+    @app_commands.command(
+        name="dkp_attendance",
+        description="Load or review raid attendance"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.autocomplete(raid=raid_autocomplete)
+    async def dkp_attendance(
+        self,
+        interaction: discord.Interaction,
+        raid: str
+    ):
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            raid_id = int(raid)
+
+            if not 0 < raid_id < 2**63:
+                raise ValueError
+
+        except ValueError:
+            await interaction.followup.send(
+                "Select a valid raid."
+            )
+            return
+
+        guild_id = interaction.guild_id
+
+        try:
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+
+                    raid_record = await conn.fetchrow(
+                        """
+                        SELECT raid_name, status
+                        FROM raids
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if not raid_record:
+                        await interaction.followup.send(
+                            "Raid not found."
+                        )
+                        return
+
+                    if raid_record["status"] != "scheduled":
+                        await interaction.followup.send(
+                            "This raid is unavailable."
+                        )
+                        return
+
+                    created = await conn.fetchval(
+                        """
+                        INSERT INTO dkp_raid_sessions (
+                            guild_id, raid_id, created_by
+                        )
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT DO NOTHING
+                        RETURNING raid_id
+                        """,
+                        guild_id,
+                        raid_id,
+                        interaction.user.id
+                    )
+
+                    session = await conn.fetchrow(
+                        """
+                        SELECT status
+                        FROM dkp_raid_sessions
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if created is not None:
+                        await conn.execute(
+                            """
+                            INSERT INTO dkp_attendance (
+                                guild_id,
+                                raid_id,
+                                discord_id,
+                                character_name,
+                                added_by
+                            )
+                            SELECT DISTINCT ON (c.discord_id)
+                                s.guild_id,
+                                s.raid_id,
+                                c.discord_id,
+                                c.character_name,
+                                $3
+                            FROM signups s
+                            JOIN characters c
+                                ON c.character_id = s.character_id
+                                AND c.guild_id = s.guild_id
+                            WHERE s.guild_id = $1
+                            AND s.raid_id = $2
+                            AND s.status = 'confirmed'
+                            ORDER BY c.discord_id,
+                                     s.signed_up_at DESC,
+                                     c.character_id
+                            ON CONFLICT DO NOTHING
+                            """,
+                            guild_id,
+                            raid_id,
+                            interaction.user.id
+                        )
+
+                    records = await conn.fetch(
+                        """
+                        SELECT character_name, awarded_dkp
+                        FROM dkp_attendance
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        ORDER BY LOWER(character_name)
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+            awarded = session["status"] == "awarded"
+
+            embed = discord.Embed(
+                title="The Ledger | Raid Attendance",
+                description=(
+                    f'**{raid_record["raid_name"]}**\n'
+                    f'Raid #{raid_id}\n'
+                    f'Players: {len(records)}\n'
+                    f'Status: {session["status"].title()}'
+                ),
+                color=0x8B1A1A
+            )
+
+            if not records:
+                embed.add_field(
+                    name="Attendance",
+                    value="No players recorded.",
+                    inline=False
+                )
+
+            for start in range(0, len(records), 10):
+                group = records[start:start + 10]
+                lines = []
+
+                for index, record in enumerate(
+                    group, start=start + 1
+                ):
+                    name = discord.utils.escape_markdown(
+                        record["character_name"]
+                    )
+
+                    line = f"{index}. {name}"
+
+                    if awarded:
+                        line += (
+                            f' — {record["awarded_dkp"]} DKP'
+                        )
+
+                    lines.append(line)
+
+                if len(embed.fields) >= 5:
+                    break
+
+                embed.add_field(
+                    name="Attendance Roster",
+                    value="\n".join(lines),
+                    inline=False
+                )
+
+            if len(records) > 50:
+                embed.add_field(
+                    name="Notice",
+                    value="Only the first 50 players are displayed.",
+                    inline=False
+                )
+
+            if not awarded:
+                embed.add_field(
+                    name="Leadership Controls",
+                    value=(
+                        "/dkp_attendance_add\n"
+                        "/dkp_attendance_remove\n\n"
+                        "No DKP has been awarded."
+                    ),
+                    inline=False
+                )
+
+            embed.set_footer(
+                text="Requiem Ultionis | The Ledger"
+            )
+
+            await interaction.followup.send(embed=embed)
+
+        except Exception as error:
+            print(f"DKP ATTENDANCE ERROR: {error}")
+            await interaction.followup.send(
+                "Unable to retrieve raid attendance."
+            )
+
+    async def change_attendance(
+        self,
+        interaction,
+        raid,
+        character,
+        add
+    ):
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            raid_id = int(raid)
+
+            if not 0 < raid_id < 2**63:
+                raise ValueError
+
+        except ValueError:
+            await interaction.followup.send(
+                "Select a valid raid."
+            )
+            return
+
+        guild_id = interaction.guild_id
+
+        try:
+            pool = await connect_database()
+
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+
+                    session = await conn.fetchrow(
+                        """
+                        SELECT status
+                        FROM dkp_raid_sessions
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        FOR UPDATE
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+                    if session is None:
+                        await interaction.followup.send(
+                            "Load attendance using "
+                            "/dkp_attendance first."
+                        )
+                        return
+
+                    if session["status"] != "open":
+                        await interaction.followup.send(
+                            "Attendance is locked because "
+                            "DKP has already been awarded."
+                        )
+                        return
+
+                    target = await self.resolve_player(
+                        interaction,
+                        conn,
+                        character
+                    )
+
+                    if target is None and not add:
+                        record = await conn.fetchrow(
+                            """
+                            SELECT discord_id, character_name
+                            FROM dkp_attendance
+                            WHERE guild_id = $1
+                            AND raid_id = $2
+                            AND LOWER(character_name) = LOWER($3)
+                            """,
+                            guild_id,
+                            raid_id,
+                            character.strip()
+                        )
+
+                        if record:
+                            target = (
+                                record["discord_id"],
+                                record["character_name"]
+                            )
+
+                    if target is None:
+                        await interaction.followup.send(
+                            "Character not found."
+                        )
+                        return
+
+                    player_id, player_name = target
+
+                    if add:
+                        existing = await conn.fetchval(
+                            """
+                            SELECT character_name
+                            FROM dkp_attendance
+                            WHERE guild_id = $1
+                            AND raid_id = $2
+                            AND discord_id = $3
+                            """,
+                            guild_id,
+                            raid_id,
+                            player_id
+                        )
+
+                        if existing is not None:
+                            await interaction.followup.send(
+                                f"{existing} is already recorded. "
+                                "Each player can only appear once."
+                            )
+                            return
+
+                        await conn.execute(
+                            """
+                            INSERT INTO dkp_attendance (
+                                guild_id,
+                                raid_id,
+                                discord_id,
+                                character_name,
+                                added_by
+                            )
+                            VALUES ($1, $2, $3, $4, $5)
+                            """,
+                            guild_id,
+                            raid_id,
+                            player_id,
+                            player_name,
+                            interaction.user.id
+                        )
+
+                        message = (
+                            f"**{player_name}** added to attendance."
+                        )
+
+                    else:
+                        removed = await conn.fetchval(
+                            """
+                            DELETE FROM dkp_attendance
+                            WHERE guild_id = $1
+                            AND raid_id = $2
+                            AND discord_id = $3
+                            RETURNING character_name
+                            """,
+                            guild_id,
+                            raid_id,
+                            player_id
+                        )
+
+                        if removed is None:
+                            await interaction.followup.send(
+                                "Player is not on the attendance roster."
+                            )
+                            return
+
+                        message = (
+                            f"**{removed}** removed from attendance."
+                        )
+
+                    total = await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM dkp_attendance
+                        WHERE guild_id = $1
+                        AND raid_id = $2
+                        """,
+                        guild_id,
+                        raid_id
+                    )
+
+            await interaction.followup.send(
+                f"{message}\n"
+                f"Total attendance: {total}\n"
+                "No DKP balances have been changed."
+            )
+
+        except Exception as error:
+            print(f"DKP ATTENDANCE CHANGE ERROR: {error}")
+            await interaction.followup.send(
+                "Unable to update attendance. "
+                "Review the roster before retrying."
+            )
+
+    @app_commands.command(
+        name="dkp_attendance_add",
+        description="Add a player to raid attendance"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.autocomplete(
+        raid=raid_autocomplete,
+        character=character_autocomplete
+    )
+    async def dkp_attendance_add(
+        self,
+        interaction: discord.Interaction,
+        raid: str,
+        character: str
+    ):
+        await self.change_attendance(
+            interaction,
+            raid,
+            character,
+            True
+        )
+
+    @app_commands.command(
+        name="dkp_attendance_remove",
+        description="Remove a player from raid attendance"
+    )
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.autocomplete(
+        raid=raid_autocomplete,
+        character=character_autocomplete
+    )
+    async def dkp_attendance_remove(
+        self,
+        interaction: discord.Interaction,
+        raid: str,
+        character: str
+    ):
+        await self.change_attendance(
+            interaction,
+            raid,
+            character,
+            False
+        )
+
+    @dkp_attendance.error
+    @dkp_attendance_add.error
+    @dkp_attendance_remove.error
+    async def attendance_error(
+        self,
+        interaction,
+        error
+    ):
+        if isinstance(
+            error,
+            app_commands.MissingPermissions
+        ):
+            await interaction.response.send_message(
+                "Only authorized leadership can manage attendance.",
+                ephemeral=True
+            )
+        else:
+            raise error
 async def setup(bot):
     await bot.add_cog(DKP(bot))
