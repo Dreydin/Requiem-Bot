@@ -121,16 +121,19 @@ class DKP(commands.Cog):
 
                 player_id, player_name = target
 
-                balance = await conn.fetchval(
+                funds = await conn.fetchrow(
                     """
-                    SELECT balance
-                    FROM dkp_accounts
-                    WHERE guild_id = $1
-                    AND discord_id = $2
-                    """,
-                    interaction.guild_id,
-                    player_id
+                    SELECT COALESCE((SELECT balance FROM dkp_accounts
+                        WHERE guild_id=$1 AND discord_id=$2),0) AS balance,
+                    COALESCE((SELECT SUM(amount) FROM dkp_transactions
+                        WHERE guild_id=$1 AND discord_id=$2
+                        AND transaction_type='earned' AND available_at>NOW()),0) AS locked,
+                    COALESCE((SELECT SUM(highest_bid) FROM dkp_auctions
+                        WHERE guild_id=$1 AND highest_bidder=$2
+                        AND status='open'),0) AS reserved
+                    """, interaction.guild_id, player_id
                 )
+                balance, locked, reserved = (int(funds[k]) for k in ('balance','locked','reserved'))
 
             embed = discord.Embed(
                 title="The Ledger | DKP Balance",
@@ -148,6 +151,13 @@ class DKP(commands.Cog):
                 value=str(balance or 0),
                 inline=False
             )
+
+            for label, value in (
+                ("Locked DKP", locked),
+                ("Reserved DKP", reserved),
+                ("Available DKP", max(0, balance - locked - reserved))
+            ):
+                embed.add_field(name=label, value=str(value), inline=False)
 
             embed.set_footer(
                 text="Requiem Ultionis | The Ledger"
@@ -278,8 +288,16 @@ class DKP(commands.Cog):
                         player_id
                     )
 
+                    reserved = await conn.fetchval(
+                        """
+                        SELECT COALESCE(SUM(highest_bid), 0)
+                        FROM dkp_auctions
+                        WHERE guild_id=$1 AND highest_bidder=$2
+                        AND status='open'
+                        """, interaction.guild_id, player_id
+                    )
                     if new_balance < 0 or (
-                        amount < 0 and new_balance < locked
+                        amount < 0 and new_balance < locked + reserved
                     ):
                         await interaction.followup.send(
                             "Insufficient available DKP."
