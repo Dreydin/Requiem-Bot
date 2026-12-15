@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import re
@@ -68,15 +67,73 @@ class Auctions(commands.Cog):
         self.refresh_lock = asyncio.Lock()
         self.item_lock = asyncio.Lock()
         self.pending = set()
+        self.catalog = []
+        self.catalog_task = None
 
     async def cog_load(self):
         self.worker.start()
+        self.catalog_task = asyncio.create_task(self.load_catalog())
 
     def cog_unload(self):
         self.worker.cancel()
+        if self.catalog_task:
+            self.catalog_task.cancel()
+
+    async def load_catalog(self):
+        while True:
+            try:
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=90)
+                ) as session:
+                    async with session.get(
+                        "https://gblaku.github.io/wow-forever-kb/api/items.json"
+                    ) as response:
+                        response.raise_for_status()
+                        data = await response.json(content_type=None)
+                if isinstance(data, dict):
+                    data = data.get("items", data.get("data", []))
+                entries = []
+                for item in data:
+                    name = item.get("name")
+                    item_id = str(item.get("id", ""))
+                    if isinstance(name, str) and name.strip() and item_id.isdigit():
+                        entries.append((name.strip(), item_id))
+                if not entries:
+                    raise ValueError("Empty item catalog")
+                self.catalog = sorted(set(entries))
+                print(f"Forever item catalog loaded: {len(self.catalog)} items")
+                await asyncio.sleep(86400)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print(f"Forever catalog unavailable: {error}")
+                await asyncio.sleep(300)
+
+    async def manual_item(self, name):
+        name = name.strip()
+        if not name or len(name) > 200:
+            raise ValueError("Enter an item name of 1 to 200 characters.")
+        pool = await connect_database()
+        async with pool.acquire() as conn:
+            return await conn.fetchrow(
+                """INSERT INTO dkp_items
+                   (source, external_item_id, item_name, metadata)
+                   VALUES ('manual', $1, $2, '{}'::jsonb)
+                   ON CONFLICT (source, external_item_id) DO UPDATE
+                   SET updated_at=NOW()
+                   RETURNING *""", name.casefold(), name
+            )
 
     async def item_lookup(self, item):
         item = item.strip()
+        if item.startswith("manual:"):
+            return await self.manual_item(item[7:])
+        if item.startswith("catalog:"):
+            _, item_id, name = item.split(":", 2)
+            try:
+                return await self.item_lookup(item_id)
+            except (ValueError, aiohttp.ClientError, asyncio.TimeoutError):
+                return await self.manual_item(name)
         match = re.fullmatch(
             r"https://(?:www\.)?wowhead\.com/forever/item=(\d+)(?:[/?#&].*)?",
             item
@@ -93,7 +150,14 @@ class Auctions(commands.Cog):
                 )
             if row:
                 return row
-            raise ValueError("Use a Forever Wowhead item link or item ID first.")
+            matches = [(name, iid) for name, iid in self.catalog
+                       if name.casefold() == item.casefold()]
+            if len(matches) == 1:
+                try:
+                    return await self.item_lookup(matches[0][1])
+                except (ValueError, aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
+            return await self.manual_item(item)
         external_id = str(int(external_id))
         if external_id == "0":
             raise ValueError("Invalid item ID.")
@@ -153,22 +217,50 @@ class Auctions(commands.Cog):
                 )
 
     async def item_autocomplete(self, interaction, current):
-        try:
-            pool = await connect_database()
-            async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """SELECT item_name,external_item_id FROM dkp_items
-                       WHERE source='wowhead-forever'
-                       AND strpos(LOWER(item_name),LOWER($1))>0
-                       ORDER BY item_name LIMIT 25""", current, timeout=1.5
-                )
-            return [
-                app_commands.Choice(name=r["item_name"][:100],
-                                    value=r["external_item_id"])
-                for r in rows
-            ]
-        except Exception:
-            return []
+        query = current.strip().casefold()
+        choices = []
+        seen = set()
+        if query and len(current) <= 93:
+            choices.append(app_commands.Choice(
+                name=("Use typed name: " + current)[:100],
+                value="manual:" + current
+            ))
+        matches = [(name, iid) for name, iid in self.catalog
+                   if query in name.casefold()]
+        matches.sort(key=lambda x: (
+            not x[0].casefold().startswith(query), x[0].casefold()
+        ))
+        for name, iid in matches[:24]:
+            value = f"catalog:{iid}:{name}"
+            if len(value) > 100:
+                value = iid
+            choices.append(app_commands.Choice(name=name[:100], value=value))
+            seen.add(iid)
+        if len(choices) < 25:
+            try:
+                pool = await asyncio.wait_for(connect_database(), timeout=0.8)
+                async with pool.acquire(timeout=0.5) as conn:
+                    rows = await conn.fetch(
+                        """SELECT item_name,external_item_id,source FROM dkp_items
+                           WHERE strpos(LOWER(item_name),LOWER($1))>0
+                           ORDER BY item_name LIMIT 25""", current, timeout=0.6
+                    )
+                for row in rows:
+                    iid = row["external_item_id"]
+                    value = iid if row["source"] == "wowhead-forever" else (
+                        "manual:" + row["item_name"]
+                    )
+                    if value in seen or len(value) > 100:
+                        continue
+                    seen.add(value)
+                    choices.append(app_commands.Choice(
+                        name=row["item_name"][:100], value=value
+                    ))
+                    if len(choices) == 25:
+                        break
+            except Exception:
+                pass
+        return choices[:25]
 
     def render(self, row):
         metadata = row["metadata"] or {}
@@ -180,7 +272,7 @@ class Auctions(commands.Cog):
             title=row["item_name"],
             url=row["item_url"],
             description=discord.utils.escape_markdown(
-                metadata.get("tooltip") or "See Wowhead for item stats."
+                metadata.get("tooltip") or ("See Wowhead for item stats." if row["item_url"] else "Manual item — stats unavailable.")
             )[:3500],
             color=colors.get(str(metadata.get("quality")), COLOR)
         )
