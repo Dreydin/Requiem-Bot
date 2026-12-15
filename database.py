@@ -21,6 +21,7 @@ async def connect_database():
             raise
 
         pool = new_pool
+
         print("PostgreSQL database connected.")
         print("Database tables are ready.")
 
@@ -195,6 +196,111 @@ async def create_tables(db_pool):
                     dkp_attendance_player_idx
                 ON dkp_attendance (
                     guild_id, discord_id
+                );
+
+                CREATE TABLE IF NOT EXISTS dkp_items (
+                    item_id BIGSERIAL PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    external_item_id TEXT NOT NULL,
+                    item_name TEXT NOT NULL,
+                    item_url TEXT,
+                    icon_url TEXT,
+                    metadata JSONB NOT NULL DEFAULT '{}',
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE (source, external_item_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS dkp_auctions (
+                    auction_id BIGSERIAL PRIMARY KEY,
+                    guild_id BIGINT NOT NULL,
+                    raid_id BIGINT,
+                    item_id BIGINT
+                        REFERENCES dkp_items(item_id),
+                    item_name TEXT NOT NULL,
+                    channel_id BIGINT NOT NULL,
+                    message_id BIGINT,
+                    created_by BIGINT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    ends_at TIMESTAMPTZ NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open'
+                        CHECK (
+                            status IN (
+                                'open',
+                                'closed',
+                                'cancelled'
+                            )
+                        ),
+                    opening_bid BIGINT NOT NULL DEFAULT 10
+                        CHECK (opening_bid >= 10),
+                    bid_increment BIGINT NOT NULL DEFAULT 5
+                        CHECK (bid_increment >= 5),
+                    highest_bid BIGINT,
+                    highest_bidder BIGINT,
+                    closed_at TIMESTAMPTZ,
+                    settlement_transaction_id BIGINT UNIQUE
+                        REFERENCES dkp_transactions(transaction_id),
+                    UNIQUE (guild_id, auction_id),
+                    FOREIGN KEY (guild_id, raid_id)
+                        REFERENCES raids(guild_id, raid_id),
+                    FOREIGN KEY (guild_id, highest_bidder)
+                        REFERENCES dkp_accounts(
+                            guild_id, discord_id
+                        ),
+                    CHECK (ends_at > created_at),
+                    CHECK (
+                        (
+                            highest_bid IS NULL
+                            AND highest_bidder IS NULL
+                        )
+                        OR (
+                            highest_bid IS NOT NULL
+                            AND highest_bidder IS NOT NULL
+                            AND highest_bid >= opening_bid
+                        )
+                    ),
+                    CHECK (
+                        (status = 'open') = (closed_at IS NULL)
+                    ),
+                    CHECK (
+                        settlement_transaction_id IS NULL
+                        OR status = 'closed'
+                    )
+                );
+
+                CREATE INDEX IF NOT EXISTS
+                    dkp_auctions_due_idx
+                ON dkp_auctions (ends_at)
+                WHERE status = 'open';
+
+                CREATE INDEX IF NOT EXISTS
+                    dkp_auctions_reserved_idx
+                ON dkp_auctions (
+                    guild_id, highest_bidder
+                )
+                WHERE status = 'open';
+
+                CREATE TABLE IF NOT EXISTS dkp_bids (
+                    bid_id BIGSERIAL PRIMARY KEY,
+                    guild_id BIGINT NOT NULL,
+                    auction_id BIGINT NOT NULL,
+                    discord_id BIGINT NOT NULL,
+                    amount BIGINT NOT NULL
+                        CHECK (amount >= 10),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    FOREIGN KEY (guild_id, auction_id)
+                        REFERENCES dkp_auctions(
+                            guild_id, auction_id
+                        ),
+                    FOREIGN KEY (guild_id, discord_id)
+                        REFERENCES dkp_accounts(
+                            guild_id, discord_id
+                        )
+                );
+
+                CREATE INDEX IF NOT EXISTS
+                    dkp_bids_auction_idx
+                ON dkp_bids (
+                    guild_id, auction_id, bid_id
                 );
             """)
 
