@@ -2,7 +2,9 @@ import os
 import time
 import asyncio
 import discord
+
 print(f"discord.py version: {discord.__version__}")
+
 from discord.ext import commands
 from database import connect_database
 
@@ -13,7 +15,7 @@ intents.message_content = True
 
 class RequiemBot(commands.Bot):
     async def setup_hook(self):
-        for module in ["characters", "raids", "dkp"]:
+        for module in ["characters", "raids", "dkp", "auctions"]:
             try:
                 await self.load_extension(module)
                 print(f"{module} module loaded successfully.")
@@ -22,6 +24,8 @@ class RequiemBot(commands.Bot):
                     f"MODULE ERROR: {module} | "
                     f"{type(error).__name__}: {error}"
                 )
+
+
 bot = RequiemBot(
     command_prefix="!",
     intents=intents
@@ -50,7 +54,6 @@ def handle_http_error(error, action):
 
     if error.status == 429:
         blocked_until = time.monotonic() + RATE_LIMIT_PAUSE
-
         print(
             f"RATE LIMIT: {action} blocked. "
             "Channel modifications paused for 30 minutes."
@@ -72,7 +75,6 @@ async def on_ready():
                 connect_database(),
                 timeout=15
             )
-
             print("Requiem database is ready.")
 
         except Exception as error:
